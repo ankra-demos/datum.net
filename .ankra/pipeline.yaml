@@ -1,0 +1,1597 @@
+# Ankra pipeline.
+# Ankra runs this pipeline in your own cluster on every push, pull request and
+# schedule it declares. Stages run as hardened Jobs sharing one workspace;
+# ${{ … }} expressions are resolved per run. Edit it here - Git is the source
+# of truth, and the definition on the default branch governs authority.
+apiVersion: ankra.io/v1
+kind: Pipeline
+metadata:
+  name: "datum.net"
+on:
+  push:
+    branches:
+      - "main"
+  pull_request:
+    fork_policy: "read_only"
+  schedule:
+    - cron: "0 6 * * 0"
+    - cron: "0 6 * * 1"
+  manual:
+    inputs:
+      - name: "target"
+        type: "choice"
+        default: "staging"
+        enum:
+          - "staging"
+          - "production"
+        required: false
+        description: "Where to deploy (staging = datum-net-gp-staging, production = datum-net-gp)"
+      - name: "project"
+        type: "string"
+        default: "datum-cloud"
+        required: false
+        description: "Datum project ID (falls back to the DATUM_PROJECT repo variable)"
+      - name: "location"
+        type: "string"
+        default: "us-central-1"
+        required: false
+        description: "Datum Compute location"
+      - name: "image_tag"
+        type: "string"
+        default: ""
+        required: false
+        description: "Tag of ghcr.io/datum-cloud/datum-net to deploy (empty = v0.0.0-<short sha> of the selected commit)"
+      - name: "force_rollout"
+        type: "boolean"
+        default: "false"
+        required: false
+        description: "Replace the instance even if the image is unchanged (use after changing the Secret)"
+      - name: "action"
+        type: "choice"
+        default: "list"
+        enum:
+          - "list"
+          - "destroy"
+        required: false
+        description: "list shows the previews; destroy removes the preview of one branch"
+      - name: "branch"
+        type: "string"
+        default: ""
+        required: false
+        description: "Branch whose preview to destroy (ignored for list)"
+      - name: "mode"
+        type: "choice"
+        default: "full"
+        enum:
+          - "changed-only"
+          - "full"
+        required: false
+        description: "Scan mode"
+concurrency:
+  group: "datum-compute-${{ (github.event_name == 'release' || inputs.target == 'production') && 'production' || 'staging' }}"
+defaults:
+  image: "buildpack-deps:noble@sha256:27bdb6ab1ca0df6acfe341752ee4d9c08a341d80e3ee75ccc3b34b79af0dfaf1"
+stages:
+  - name: "ci"
+    kind: "run"
+    run: |-
+      echo "This step used datum-cloud/actions/.github/workflows/ci-basic.yaml@v1.31.0, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    when:
+      events:
+        - "push"
+        - "pull_request"
+  - name: "target"
+    kind: "run"
+    run: |-
+      if [ "$EVENT" = release ] || [ "$INPUT_TARGET" = production ]; then
+        {
+          echo "target=production"
+          echo "workload=datum-net-gp"
+          echo "secret_name=datum-net-secrets"
+        } >> "$GITHUB_OUTPUT"
+      else
+        {
+          echo "target=staging"
+          echo "workload=datum-net-gp-staging"
+          echo "secret_name=datum-net-staging-secrets"
+        } >> "$GITHUB_OUTPUT"
+      fi
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      EVENT: "${{ github.event_name }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      INPUT_TARGET: "${{ inputs.target }}"
+    timeout: "5m"
+  - name: "latest"
+    kind: "run"
+    run: |-
+      if [ "$EVENT" != release ]; then
+        echo "proceed=true" >> "$GITHUB_OUTPUT"
+        exit 0
+      fi
+      # The latest release API skips pre-releases and drafts.
+      latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+      if [ "$latest" = "$RELEASE_TAG" ]; then
+        echo "proceed=true" >> "$GITHUB_OUTPUT"
+      else
+        echo "::notice::Skipping $RELEASE_TAG: the latest release is $latest."
+        echo "proceed=false" >> "$GITHUB_OUTPUT"
+      fi
+    needs:
+      - "target"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      EVENT: "${{ github.event_name }}"
+      GH_TOKEN: "${{ github.token }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      RELEASE_TAG: "${{ github.event.release.tag_name }}"
+    timeout: "5m"
+  - name: "name-the-image"
+    kind: "run"
+    run: |-
+      # publish.yml tags every main build v0.0.0-<short sha> and every
+      # release with its version. A push to main deploys the build of that
+      # commit. Redeploying the same tag does not replace the running
+      # instance, so use a new tag or set force_rollout.
+      if [ "$RUN_EVENT" = "release" ]; then
+        # publish-docker tags releases as v{{version}}, so a tag without
+        # the leading v still maps to the v-prefixed image.
+        tag="v${RELEASE_TAG#v}"
+      else
+        tag="${IMAGE_TAG:-v0.0.0-${GITHUB_SHA::7}}"
+      fi
+      echo "image=${IMAGE_REPO}:${tag}" >> "$GITHUB_OUTPUT"
+    needs:
+      - "latest"
+    if: "needs.guard.outputs.proceed == 'true'"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      IMAGE_TAG: "${{ inputs.image_tag }}"
+      RELEASE_TAG: "${{ github.event.release.tag_name }}"
+      RUN_EVENT: "${{ github.event_name }}"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "wait-for-the-image"
+    kind: "run"
+    run: |-
+      attempts=1
+      [ "$RUN_EVENT" != workflow_dispatch ] && attempts=40
+      for i in $(seq 1 "$attempts"); do
+        docker buildx imagetools inspect "$IMAGE" >/dev/null 2>&1 && exit 0
+        if [ "$i" -lt "$attempts" ]; then
+          echo "attempt $i: $IMAGE is not published yet"
+          sleep 30
+        fi
+      done
+      echo "::error::$IMAGE was not found. Wait for the Publish Website run to finish, or pass image_tag."
+      exit 1
+    needs:
+      - "name-the-image"
+    if: "needs.guard.outputs.proceed == 'true'"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE: "${{ steps.ref.outputs.image }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      RUN_EVENT: "${{ github.event_name }}"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "install-datumctl"
+    kind: "run"
+    run: |-
+      curl -fsSLo "$RUNNER_TEMP/datumctl.deb" \
+        "https://github.com/datum-cloud/datumctl/releases/download/v${DATUMCTL_VERSION}/datumctl_${DATUMCTL_VERSION}_linux_amd64.deb"
+      sudo dpkg -i "$RUNNER_TEMP/datumctl.deb"
+      # The 72 MB plugin download has a fixed 60 s client timeout.
+      for attempt in 1 2 3; do
+        datumctl plugin install "compute@${COMPUTE_PLUGIN_VERSION}" && break
+        [ "$attempt" = 3 ] && { echo "::error::could not install the compute plugin"; exit 1; }
+        sleep 10
+      done
+    needs:
+      - "wait-for-the-image"
+    if: "needs.guard.outputs.proceed == 'true'"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "log-in-to-datum-cloud"
+    kind: "run"
+    run: |-
+      umask 077
+      printf '%s' "$DATUM_SA_CREDENTIALS" > "$RUNNER_TEMP/datum-sa.json"
+      datumctl login --credentials "$RUNNER_TEMP/datum-sa.json"
+      rm -f "$RUNNER_TEMP/datum-sa.json"
+    needs:
+      - "install-datumctl"
+    if: "needs.guard.outputs.proceed == 'true'"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      DATUM_SA_CREDENTIALS: "${{ secrets.DATUM_SA_CREDENTIALS }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "check-the-secret"
+    kind: "run"
+    run: |-
+      datumctl get secret "$SECRET_NAME" -n default --project "$DATUM_PROJECT" -o json |
+        python3 -I -c '
+      import base64, json, sys
+      required = ["API_URL", "APP_ID", "APP_INSTALLATION_ID", "APP_PRIVATE_KEY",
+                  "STRAPI_URL", "STRAPI_TOKEN", "STRAPI_WEBHOOK_SECRET"]
+      multiline = {"APP_PRIVATE_KEY", "NEWSLETTER_SA_CREDENTIALS"}
+      data = json.load(sys.stdin).get("data") or {}
+      problems = [f"{k}: missing" for k in required if k not in data]
+      for key, value in data.items():
+          raw = base64.b64decode(value)
+          try:
+              text = raw.decode("ascii")
+          except UnicodeDecodeError:
+              problems.append(f"{key}: not ASCII text")
+              continue
+          allowed = "\n" if key in multiline else ""
+          if not text:
+              problems.append(f"{key}: empty")
+          elif not all(c.isprintable() or c in allowed for c in text):
+              problems.append(f"{key}: contains control characters")
+      for p in problems:
+          print(f"::error::Secret has a bad value - {p}")
+      sys.exit(1 if problems else 0)'
+    needs:
+      - "log-in-to-datum-cloud"
+    if: "needs.guard.outputs.proceed == 'true'"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "deploy"
+    kind: "run"
+    run: |-
+      args=()
+      # Instances read the Secret only at start. A changed env value makes
+      # a new template, which rolls the instance.
+      if [ "$FORCE_ROLLOUT" = true ]; then
+        args+=(--env "DEPLOY_REV=${GITHUB_RUN_ID}")
+      fi
+      datumctl compute deploy "$WORKLOAD" \
+        --project "$DATUM_PROJECT" \
+        --image "$IMAGE" \
+        --location "$LOCATION" \
+        --http-port 4321 \
+        --instance-type datumcloud/d1-standard-2 \
+        --runtime-class general-purpose \
+        --env "HOST=::" \
+        --env-from-secret "$SECRET_NAME" \
+        "${args[@]}" \
+        --yes | tee "$RUNNER_TEMP/deploy.log"
+      url="$(grep -oE 'https://[a-z0-9.-]+\.datumproxy\.net' "$RUNNER_TEMP/deploy.log" | tail -n 1)"
+      echo "url=${url}" >> "$GITHUB_OUTPUT"
+    needs:
+      - "check-the-secret"
+    if: "needs.guard.outputs.proceed == 'true'"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      FORCE_ROLLOUT: "${{ inputs.force_rollout }}"
+      IMAGE: "${{ steps.ref.outputs.image }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "check-the-rollout-status"
+    kind: "run"
+    run: |-
+      log="$RUNNER_TEMP/deploy.log"
+      # The workload must now run exactly the image this run meant to deploy.
+      datumctl get workload "$WORKLOAD" -n default --project "$DATUM_PROJECT" -o json |
+        jq -e --arg image "$IMAGE" '.spec.template.spec.runtime.sandbox.containers[0].image == $image' >/dev/null || {
+          echo "::error::workload $WORKLOAD is not running $IMAGE"
+          exit 1
+        }
+      # These three lines appear in every successful deploy: the rollout
+      # finished, the edge is programmed, and the certificate is issued.
+      for expected in 'Rollout complete' 'Edge .*programmed' 'Certificate .*issued'; do
+        grep -qE "$expected" "$log" || { echo "::error::deploy output has no '$expected'"; exit 1; }
+      done
+      # The command reports the URL as live as soon as the edge is programmed
+      # and the certificate is issued, so its "Backends N healthy" progress
+      # row appears only when a backend was healthy at that instant. Read the
+      # live status instead and wait for a backend to report healthy.
+      health=""
+      for i in $(seq 1 20); do
+        health="$(datumctl compute workloads describe "$WORKLOAD" --project "$DATUM_PROJECT" 2>/dev/null || true)"
+        printf '%s' "$health" | grep -qE '[1-9][0-9]* of [0-9]+ backends healthy' && break
+        echo "attempt $i: no healthy backend yet"
+        sleep 15
+      done
+      printf '%s' "$health" | grep -qE '[1-9][0-9]* of [0-9]+ backends healthy' || {
+        echo "::error::workload $WORKLOAD has no healthy backend"
+        exit 1
+      }
+      datumctl get workload "$WORKLOAD" -n default --project "$DATUM_PROJECT" -o json |
+        jq -e '.status.conditions[] | select(.type == "Available") | .status == "True"' >/dev/null || {
+          echo "::error::workload $WORKLOAD is not Available"
+          exit 1
+        }
+    needs:
+      - "deploy"
+    if: "needs.guard.outputs.proceed == 'true'"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE: "${{ steps.ref.outputs.image }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "smoke-test"
+    kind: "run"
+    run: |-
+      if [ -z "$BASIC_AUTH" ]; then
+        echo "DATUM_BASIC_AUTH is not set; skipping the page check."
+        exit 0
+      fi
+      [ -n "$URL" ] || { echo "::error::deploy printed no URL"; exit 1; }
+      # The URL's DNS can lag the rollout, and the edge may answer 503 for a
+      # few minutes after an instance is replaced, so retry before failing.
+      for i in $(seq 1 20); do
+        code="$(curl -s -o /dev/null -m 15 -u "$BASIC_AUTH" -w '%{http_code}' "$URL/" || true)"
+        echo "attempt $i: GET / -> ${code:-000}"
+        [ "$code" = 200 ] && exit 0
+        sleep 15
+      done
+      echo "::error::$URL did not return 200 within 5 minutes"
+      exit 1
+    needs:
+      - "check-the-rollout-status"
+    if: "needs.guard.outputs.proceed == 'true'"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      BASIC_AUTH: "${{ secrets.DATUM_BASIC_AUTH }}"
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      URL: "${{ steps.deploy.outputs.url }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "summary"
+    kind: "run"
+    run: |-
+      {
+        echo "### Datum Compute"
+        echo "- Target: \`${TARGET}\`"
+        echo "- Project: \`$DATUM_PROJECT\`"
+        echo "- Workload: \`$WORKLOAD\`"
+        echo "- Image: \`${IMAGE:-none}\`"
+        echo "- URL: ${URL:-none}"
+      } >> "$GITHUB_STEP_SUMMARY"
+    needs:
+      - "smoke-test"
+    if: "always()"
+    when:
+      events:
+        - "push"
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE: "${{ steps.ref.outputs.image }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      SECRET_NAME: "${{ needs.guard.outputs.secret_name }}"
+      TARGET: "${{ needs.guard.outputs.target }}"
+      URL: "${{ steps.deploy.outputs.url }}"
+      WORKLOAD: "${{ needs.guard.outputs.workload }}"
+    timeout: "45m"
+  - name: "pnpm-policy"
+    kind: "run"
+    run: |-
+      echo "This step used datum-cloud/actions/.github/workflows/pnpm-policy.yaml@v1.31.0, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    when:
+      events:
+        - "push"
+        - "pull_request"
+        - "manual"
+        - "api"
+  - name: "checkout"
+    kind: "checkout"
+    if: "github.repository == 'datum-cloud/datum.net' && github.event.ref_type == 'branch' && !startsWith(github.event.ref, 'dependabot/') && !startsWith(github.event.ref, 'renovate/')"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ github.event.ref }}"
+    timeout: "20m"
+  - name: "check-preview-names"
+    kind: "run"
+    run: "bash .github/scripts/preview.sh self-test"
+    needs:
+      - "checkout"
+    if: "github.repository == 'datum-cloud/datum.net' && github.event.ref_type == 'branch' && !startsWith(github.event.ref, 'dependabot/') && !startsWith(github.event.ref, 'renovate/')"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ github.event.ref }}"
+    timeout: "20m"
+  - name: "install-datumctl-2"
+    kind: "run"
+    run: |-
+      curl -fsSLo "$RUNNER_TEMP/datumctl.deb" \
+        "https://github.com/datum-cloud/datumctl/releases/download/v${DATUMCTL_VERSION}/datumctl_${DATUMCTL_VERSION}_linux_amd64.deb"
+      sudo dpkg -i "$RUNNER_TEMP/datumctl.deb"
+      # The 72 MB plugin download has a fixed 60 s client timeout.
+      for attempt in 1 2 3; do
+        datumctl plugin install "compute@${COMPUTE_PLUGIN_VERSION}" && break
+        [ "$attempt" = 3 ] && { echo "::error::could not install the compute plugin"; exit 1; }
+        sleep 10
+      done
+    needs:
+      - "check-preview-names"
+    if: "github.repository == 'datum-cloud/datum.net' && github.event.ref_type == 'branch' && !startsWith(github.event.ref, 'dependabot/') && !startsWith(github.event.ref, 'renovate/')"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ github.event.ref }}"
+    timeout: "20m"
+  - name: "log-in-to-datum-cloud-2"
+    kind: "run"
+    run: |-
+      umask 077
+      printf '%s' "$DATUM_SA_CREDENTIALS" > "$RUNNER_TEMP/datum-sa.json"
+      datumctl login --credentials "$RUNNER_TEMP/datum-sa.json"
+      rm -f "$RUNNER_TEMP/datum-sa.json"
+    needs:
+      - "install-datumctl-2"
+    if: "github.repository == 'datum-cloud/datum.net' && github.event.ref_type == 'branch' && !startsWith(github.event.ref, 'dependabot/') && !startsWith(github.event.ref, 'renovate/')"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ vars.DATUM_PROJECT || 'datum-cloud' }}"
+      DATUM_SA_CREDENTIALS: "${{ secrets.DATUM_SA_CREDENTIALS }}"
+      PREVIEW_BRANCH: "${{ github.event.ref }}"
+    timeout: "20m"
+  - name: "destroy-the-preview"
+    kind: "run"
+    run: |-
+      bash .github/scripts/preview.sh cleanup
+      echo "Preview of \`${PREVIEW_BRANCH}\` removed (or there was none)." >> "$GITHUB_STEP_SUMMARY"
+    needs:
+      - "log-in-to-datum-cloud-2"
+    if: "github.repository == 'datum-cloud/datum.net' && github.event.ref_type == 'branch' && !startsWith(github.event.ref, 'dependabot/') && !startsWith(github.event.ref, 'renovate/')"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ github.event.ref }}"
+    timeout: "20m"
+  - name: "checkout-2"
+    kind: "checkout"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch }}"
+    timeout: "20m"
+  - name: "check-inputs"
+    kind: "run"
+    run: |-
+      bash .github/scripts/preview.sh self-test
+      if [ "$ACTION" = destroy ] && [ -z "$PREVIEW_BRANCH" ]; then
+        echo "::error::destroy needs a branch"
+        exit 1
+      fi
+    needs:
+      - "checkout-2"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      ACTION: "${{ inputs.action }}"
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch }}"
+    timeout: "20m"
+  - name: "install-datumctl-3"
+    kind: "run"
+    run: |-
+      curl -fsSLo "$RUNNER_TEMP/datumctl.deb" \
+        "https://github.com/datum-cloud/datumctl/releases/download/v${DATUMCTL_VERSION}/datumctl_${DATUMCTL_VERSION}_linux_amd64.deb"
+      sudo dpkg -i "$RUNNER_TEMP/datumctl.deb"
+      # The 72 MB plugin download has a fixed 60 s client timeout.
+      for attempt in 1 2 3; do
+        datumctl plugin install "compute@${COMPUTE_PLUGIN_VERSION}" && break
+        [ "$attempt" = 3 ] && { echo "::error::could not install the compute plugin"; exit 1; }
+        sleep 10
+      done
+    needs:
+      - "check-inputs"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch }}"
+    timeout: "20m"
+  - name: "log-in-to-datum-cloud-3"
+    kind: "run"
+    run: |-
+      umask 077
+      printf '%s' "$DATUM_SA_CREDENTIALS" > "$RUNNER_TEMP/datum-sa.json"
+      datumctl login --credentials "$RUNNER_TEMP/datum-sa.json"
+      rm -f "$RUNNER_TEMP/datum-sa.json"
+    needs:
+      - "install-datumctl-3"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      DATUM_SA_CREDENTIALS: "${{ secrets.DATUM_SA_CREDENTIALS }}"
+      PREVIEW_BRANCH: "${{ inputs.branch }}"
+    timeout: "20m"
+  - name: "destroy-the-preview-2"
+    kind: "run"
+    run: "bash .github/scripts/preview.sh cleanup"
+    needs:
+      - "log-in-to-datum-cloud-3"
+    if: "inputs.action == 'destroy'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch }}"
+    timeout: "20m"
+  - name: "list-the-previews"
+    kind: "run"
+    run: |-
+      set -o pipefail
+      {
+        echo "### Datum Compute previews in \`${DATUM_PROJECT}\`"
+        bash .github/scripts/preview.sh list
+      } | tee -a "$GITHUB_STEP_SUMMARY"
+    needs:
+      - "destroy-the-preview-2"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch }}"
+    timeout: "20m"
+  - name: "checkout-the-workflow"
+    kind: "checkout"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+    timeout: "30m"
+  - name: "check-preview-names-2"
+    kind: "run"
+    run: |-
+      bash .github/scripts/preview.sh self-test
+      cp .github/scripts/preview.sh "$RUNNER_TEMP/preview.sh"
+    needs:
+      - "checkout-the-workflow"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+    timeout: "30m"
+  - name: "checkout-the-preview-branch"
+    kind: "checkout"
+    with:
+      ref: "${{ env.PREVIEW_BRANCH }}"
+    needs:
+      - "check-preview-names-2"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+    timeout: "30m"
+  - name: "name-the-preview"
+    kind: "run"
+    run: "bash \"$RUNNER_TEMP/preview.sh\" names >> \"$GITHUB_OUTPUT\""
+    needs:
+      - "checkout-the-preview-branch"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+    timeout: "30m"
+  - name: "build-and-push-the-preview-image"
+    kind: "run"
+    run: |-
+      echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      docker build --platform linux/amd64 --target production --tag "$IMAGE" .
+      docker push "$IMAGE"
+      docker logout ghcr.io
+    needs:
+      - "name-the-preview"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      GITHUB_TOKEN: "${{ github.token }}"
+      IMAGE: "${{ steps.names.outputs.image }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+    timeout: "30m"
+  - name: "checkout-the-workflow-2"
+    kind: "checkout"
+    needs:
+      - "build-and-push-the-preview-image"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "check-inputs-2"
+    kind: "run"
+    run: |-
+      bash .github/scripts/preview.sh self-test
+      bash .github/scripts/preview.sh credentials-check
+    needs:
+      - "checkout-the-workflow-2"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BASIC_AUTH: "${{ secrets.PREVIEW_BASIC_AUTH }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "install-datumctl-4"
+    kind: "run"
+    run: |-
+      curl -fsSLo "$RUNNER_TEMP/datumctl.deb" \
+        "https://github.com/datum-cloud/datumctl/releases/download/v${DATUMCTL_VERSION}/datumctl_${DATUMCTL_VERSION}_linux_amd64.deb"
+      sudo dpkg -i "$RUNNER_TEMP/datumctl.deb"
+      # The 72 MB plugin download has a fixed 60 s client timeout.
+      for attempt in 1 2 3; do
+        datumctl plugin install "compute@${COMPUTE_PLUGIN_VERSION}" && break
+        [ "$attempt" = 3 ] && { echo "::error::could not install the compute plugin"; exit 1; }
+        sleep 10
+      done
+    needs:
+      - "check-inputs-2"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "log-in-to-datum-cloud-4"
+    kind: "run"
+    run: |-
+      umask 077
+      printf '%s' "$DATUM_SA_CREDENTIALS" > "$RUNNER_TEMP/datum-sa.json"
+      datumctl login --credentials "$RUNNER_TEMP/datum-sa.json"
+      rm -f "$RUNNER_TEMP/datum-sa.json"
+    needs:
+      - "install-datumctl-4"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      DATUM_SA_CREDENTIALS: "${{ secrets.DATUM_SA_CREDENTIALS }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "check-the-preview-secret"
+    kind: "run"
+    run: "bash .github/scripts/preview.sh check-secret"
+    needs:
+      - "log-in-to-datum-cloud-4"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "deploy-and-protect"
+    kind: "run"
+    run: |-
+      # Without this, a failed deploy is hidden by tee.
+      set -o pipefail
+      datumctl compute deploy "$PREVIEW_WORKLOAD" \
+        --project "$DATUM_PROJECT" \
+        --image "$IMAGE" \
+        --location "$LOCATION" \
+        --http-port 4321 \
+        --instance-type datumcloud/d1-standard-2 \
+        --runtime-class general-purpose \
+        --env "HOST=::" \
+        --env-from-secret "$PREVIEW_SECRET_NAME" \
+        --yes | tee "$RUNNER_TEMP/deploy.log"
+      bash .github/scripts/preview.sh auth
+      url="$(grep -oE 'https://[a-z0-9.-]+\.datumproxy\.net' "$RUNNER_TEMP/deploy.log" | tail -n 1 || true)"
+      [ -n "$url" ] || { echo "::error::deploy printed no URL"; exit 1; }
+      echo "url=${url}" >> "$GITHUB_OUTPUT"
+    needs:
+      - "check-the-preview-secret"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE: "${{ needs.build.outputs.image }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BASIC_AUTH: "${{ secrets.PREVIEW_BASIC_AUTH }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "check-the-rollout"
+    kind: "run"
+    run: |-
+      datumctl get workload "$PREVIEW_WORKLOAD" -n default --project "$DATUM_PROJECT" -o json |
+        jq -e --arg image "$IMAGE" '.spec.template.spec.runtime.sandbox.containers[0].image == $image' >/dev/null || {
+          echo "::error::workload $PREVIEW_WORKLOAD is not running $IMAGE"
+          exit 1
+        }
+    needs:
+      - "deploy-and-protect"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE: "${{ needs.build.outputs.image }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "confirm-basic-auth"
+    kind: "run"
+    run: "bash .github/scripts/preview.sh verify"
+    needs:
+      - "check-the-rollout"
+    if: "github.repository == 'datum-cloud/datum.net'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BASIC_AUTH: "${{ secrets.PREVIEW_BASIC_AUTH }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_URL: "${{ steps.deploy.outputs.url }}"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "destroy-the-preview-3"
+    kind: "run"
+    run: "bash .github/scripts/preview.sh cleanup"
+    needs:
+      - "confirm-basic-auth"
+    if: "(failure() || cancelled()) && steps.deploy.outcome != 'skipped'"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+    timeout: "45m"
+  - name: "summary-2"
+    kind: "run"
+    run: |-
+      {
+        echo "### Datum Compute preview"
+        echo "- Branch: \`${PREVIEW_BRANCH}\`"
+        echo "- Project: \`${DATUM_PROJECT}\`"
+        echo "- Workload: \`${PREVIEW_WORKLOAD:-none}\`"
+        echo "- Image: \`${IMAGE:-none}\`"
+        if [ "$OUTCOME" = success ]; then
+          echo "- URL: ${URL:-none} (Basic Authentication)"
+        else
+          echo "- URL: none, the preview was removed (${OUTCOME})"
+        fi
+      } >> "$GITHUB_STEP_SUMMARY"
+    needs:
+      - "destroy-the-preview-3"
+    if: "always()"
+    when:
+      events:
+        - "manual"
+        - "api"
+    env:
+      COMPUTE_PLUGIN_VERSION: "v0.12.4"
+      DATUMCTL_VERSION: "0.21.0"
+      DATUM_PROJECT: "${{ inputs.project || vars.DATUM_PROJECT || 'datum-cloud' }}"
+      IMAGE: "${{ needs.build.outputs.image }}"
+      IMAGE_REPO: "ghcr.io/datum-cloud/datum-net"
+      LOCATION: "${{ inputs.location || 'us-central-1' }}"
+      OUTCOME: "${{ job.status }}"
+      PREVIEW_BRANCH: "${{ inputs.branch || github.ref_name }}"
+      PREVIEW_SECRET_NAME: "datum-net-preview-secrets"
+      PREVIEW_WORKLOAD: "${{ needs.build.outputs.workload }}"
+      URL: "${{ steps.deploy.outputs.url }}"
+    timeout: "45m"
+  - name: "checkout-repository"
+    kind: "checkout"
+    when:
+      events:
+        - "push"
+  - name: "build-and-push"
+    kind: "run"
+    run: |-
+      echo "This step used datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    when:
+      events:
+        - "push"
+  - name: "publish-kustomize-bundles"
+    kind: "run"
+    run: |-
+      echo "This step used datum-cloud/actions/.github/workflows/publish-kustomize-bundle.yaml@v1.31.0, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    when:
+      events:
+        - "push"
+  - name: "checkout-3"
+    kind: "checkout"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "setup-pnpm"
+    kind: "run"
+    run: |-
+      echo "This step used pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    needs:
+      - "checkout-3"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "install-dependencies"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm install --frozen-lockfile --ignore-scripts"
+    needs:
+      - "setup-pnpm"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "checkout-4"
+    kind: "checkout"
+    needs:
+      - "install-dependencies"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "setup-pnpm-2"
+    kind: "run"
+    run: |-
+      echo "This step used pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    needs:
+      - "checkout-4"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "install-dependencies-2"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm install --frozen-lockfile --ignore-scripts"
+    needs:
+      - "setup-pnpm-2"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "test-the-audit-gate"
+    kind: "run"
+    image: "node:26"
+    run: "scripts/pnpm-audit.test.sh"
+    needs:
+      - "install-dependencies-2"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "audit-dependencies"
+    kind: "run"
+    image: "node:26"
+    run: "scripts/pnpm-audit.sh GHSA-fc5q-39xc-vjpf=2026-12-01"
+    needs:
+      - "test-the-audit-gate"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+      PNPM_AUDIT_LEVEL: "high"
+  - name: "run-type-check"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm run typecheck"
+    needs:
+      - "audit-dependencies"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "run-eslint"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm run lint"
+    needs:
+      - "run-type-check"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "run-prettier-check"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm run format:check"
+    needs:
+      - "run-eslint"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "run-markdown-lint-check"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm run lint:md"
+    needs:
+      - "run-prettier-check"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "checkout-5"
+    kind: "checkout"
+    needs:
+      - "run-markdown-lint-check"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "setup-pnpm-3"
+    kind: "run"
+    run: |-
+      echo "This step used pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    needs:
+      - "checkout-5"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "install-dependencies-3"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm install --frozen-lockfile --ignore-scripts"
+    needs:
+      - "setup-pnpm-3"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "build"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm run build"
+    needs:
+      - "install-dependencies-3"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "run-unit-tests"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm run test:unit"
+    needs:
+      - "build"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "run-server-tests"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm run test:server"
+    needs:
+      - "run-unit-tests"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "check-workflow-status"
+    kind: "run"
+    run: |-
+      if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" ]]; then
+        echo "❌ Workflow failed because one or more jobs failed"
+        exit 1
+      elif [[ "${{ contains(needs.*.result, 'cancelled') }}" == "true" ]]; then
+        echo "⚠️ Workflow cancelled because one or more jobs were cancelled"
+        exit 1
+      else
+        echo "✅ All jobs completed successfully"
+      fi
+    needs:
+      - "install-dependencies"
+      - "run-markdown-lint-check"
+      - "run-server-tests"
+    if: "always()"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+    env:
+      HUSKY: "0"
+      NODE_ENV: "development"
+  - name: "checkout-6"
+    kind: "checkout"
+    with:
+      fetch_depth: "0"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+  - name: "determine-scan-range"
+    kind: "run"
+    run: |-
+      if [ "${{ github.event_name }}" = "pull_request" ]; then
+        base="${{ github.event.pull_request.base.sha }}"
+        # The PR merge-ref checkout does not always contain base.sha, so fetch it.
+        git fetch --no-tags --quiet origin "$base"
+        echo "log_opts=$base..HEAD" >> "$GITHUB_OUTPUT"
+      elif [ "${{ github.event.before }}" = "0000000000000000000000000000000000000000" ]; then
+        echo "log_opts=-1" >> "$GITHUB_OUTPUT"
+      else
+        echo "log_opts=${{ github.event.before }}..${{ github.event.after }}" >> "$GITHUB_OUTPUT"
+      fi
+    needs:
+      - "checkout-6"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+  - name: "scan-commits-with-betterleaks"
+    kind: "run"
+    run: |-
+      # git inside the container runs as a different uid than the mounted
+      # workspace owner; set safe.directory via env so it does not refuse
+      # with "detected dubious ownership" (no writes to a global gitconfig).
+      docker run --rm -v "$GITHUB_WORKSPACE:/repo" \
+        -e GIT_CONFIG_COUNT=1 \
+        -e GIT_CONFIG_KEY_0=safe.directory \
+        -e GIT_CONFIG_VALUE_0=/repo \
+        ghcr.io/betterleaks/betterleaks:v1.3.1 \
+        git /repo --redact --no-banner --log-opts="${{ steps.range.outputs.log_opts }}"
+    needs:
+      - "determine-scan-range"
+    when:
+      events:
+        - "push"
+        - "pull_request"
+  - name: "checkout-7"
+    kind: "checkout"
+    with:
+      fetch_depth: "${{ github.event_name == 'pull_request' && 0 || 1 }}"
+    if: "github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "setup-pnpm-4"
+    kind: "run"
+    run: |-
+      echo "This step used pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    needs:
+      - "checkout-7"
+    if: "github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "install-dependencies-4"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm install --frozen-lockfile --ignore-scripts"
+    needs:
+      - "setup-pnpm-4"
+    if: "github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "build-site"
+    kind: "run"
+    image: "node:26"
+    run: "pnpm run build"
+    needs:
+      - "install-dependencies-4"
+    if: "github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      NODE_ENV: "production"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "collect-changed-page-files-pr-only"
+    kind: "run"
+    image: "node:26"
+    run: |-
+      base="${{ github.event.pull_request.base.sha }}"
+      head="${{ github.event.pull_request.head.sha }}"
+      # The PR merge-ref checkout does not always contain base.sha, so a bare
+      # `git diff "$base"` dies with "fatal: bad object". Fetch both commits
+      # explicitly, then diff with merge-base (three-dot) semantics. No `|| true`:
+      # a broken diff must fail the job, not silently report "no changes".
+      git fetch --no-tags --quiet origin "$base" "$head"
+      changed="$(git diff --name-only "$base...$head" -- 'src/pages/**' 'src/content/**')"
+      {
+        echo 'files<<EOF'
+        printf '%s\n' "$changed"
+        echo 'EOF'
+      } >> "$GITHUB_OUTPUT"
+    needs:
+      - "build-site"
+    if: "github.event_name == 'pull_request'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "resolve-scan-mode"
+    kind: "run"
+    image: "node:26"
+    run: |-
+      if [ "${{ github.event_name }}" = "pull_request" ]; then
+        echo "value=changed-only" >> "$GITHUB_OUTPUT"
+      elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+        echo "value=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+      else
+        echo "value=full" >> "$GITHUB_OUTPUT"
+      fi
+    needs:
+      - "collect-changed-page-files-pr-only"
+    if: "github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "fetch-previous-weekly-audit-body-for-trend-arrow"
+    kind: "run"
+    image: "node:26"
+    run: |-
+      set -euo pipefail
+      # Most recent seo-audit issue in any state (closed by next run, but could still be open).
+      prev_body="$(gh issue list --label seo-audit --state all --limit 1 --json body --jq '.[0].body // ""' || echo '')"
+      {
+        echo 'body<<SEOPREV_EOF'
+        printf '%s\n' "$prev_body"
+        echo 'SEOPREV_EOF'
+      } >> "$GITHUB_OUTPUT"
+    needs:
+      - "resolve-scan-mode"
+    if: "github.event_name != 'pull_request'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "run-seo-review"
+    kind: "run"
+    image: "node:26"
+    run: "node scripts/seo-review.mjs"
+    needs:
+      - "fetch-previous-weekly-audit-body-for-trend-arrow"
+    if: "github.event_name != 'pull_request' || github.event.pull_request.user.type != 'Bot'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ANTHROPIC_API_KEY: "${{ secrets.ANTHROPIC_API_KEY }}"
+      ASTRO_TELEMETRY_DISABLED: "1"
+      CHANGED_FILES: "${{ steps.changed.outputs.files }}"
+      DIST_DIR: "dist/client"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      OUTPUT_FILE: ".tmp/seo-review.md"
+      PREVIOUS_AUDIT_BODY: "${{ steps.prev.outputs.body }}"
+      SCAN_MODE: "${{ steps.mode.outputs.value }}"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "post-or-update-pr-comment"
+    kind: "run"
+    run: |-
+      echo "This step used marocchino/sticky-pull-request-comment@v3, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
+    needs:
+      - "run-seo-review"
+    if: "github.event_name == 'pull_request' && steps.seo-review.outputs.mode != 'skipped-no-changes'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "open-weekly-audit-issue"
+    kind: "run"
+    image: "node:26"
+    run: |-
+      set -euo pipefail
+      DATE="$(date -u +%Y-%m-%d)"
+      TITLE="SEO Audit — ${DATE}"
+      BODY_FILE=".tmp/seo-review.md"
+      # Ensure label exists (idempotent).
+      gh label create seo-audit --color BFD4F2 --description "Weekly SEO audit reports" 2>/dev/null || true
+      # Close any older open audit issues to keep the list tidy.
+      gh issue list --label seo-audit --state open --json number,title \
+        --jq '.[] | select(.title != "'"$TITLE"'") | .number' \
+        | xargs -I{} gh issue close {} --comment "Superseded by ${TITLE}." || true
+      ISSUE_URL="$(gh issue create \
+        --title "$TITLE" \
+        --label seo-audit \
+        --body-file "$BODY_FILE")"
+      echo "url=$ISSUE_URL" >> "$GITHUB_OUTPUT"
+    needs:
+      - "post-or-update-pr-comment"
+    if: "github.event_name != 'pull_request'"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+      HUSKY: "0"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "notify-slack"
+    kind: "run"
+    image: "node:26"
+    run: |-
+      set -euo pipefail
+      DATE="$(date -u +%Y-%m-%d)"
+      curl -s -f -X POST "$SLACK_WEBHOOK_URL" \
+        -H 'Content-Type: application/json' \
+        -d "{\"text\":\"*SEO Audit — ${DATE}* :mag:\n<${ISSUE_URL}|View full report on GitHub>\"}"
+    needs:
+      - "open-weekly-audit-issue"
+    if: "github.event_name != 'pull_request' && env.SLACK_WEBHOOK_URL != ''"
+    when:
+      events:
+        - "pull_request"
+        - "schedule"
+        - "manual"
+        - "api"
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      HUSKY: "0"
+      ISSUE_URL: "${{ steps.audit-issue.outputs.url }}"
+      NODE_ENV: "development"
+      SLACK_WEBHOOK_URL: "${{ secrets.SLACK_WEBHOOK_URL }}"
+  - name: "vuln-scan"
+    kind: "run"
+    run: |-
+      echo "This step used datum-cloud/actions/.github/workflows/vuln-scan.yaml@v1.31.0, which the converter could not map to an Ankra stage."
+      echo "Replace it with an image that already provides what the action did, a script, or an ankra/* step."
+      exit 1
