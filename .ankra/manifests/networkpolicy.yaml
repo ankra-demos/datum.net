@@ -1,13 +1,13 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: datum.net
+  name: datum-net
   labels:
-    app.kubernetes.io/name: datum.net
+    app.kubernetes.io/name: datum-net
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: datum.net
+      app.kubernetes.io/name: datum-net
   policyTypes:
     - Ingress
   ingress:
