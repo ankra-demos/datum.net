@@ -1,9 +1,9 @@
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
-  name: datum.net-db
+  name: datum-net-db
   labels:
-    app.kubernetes.io/name: datum.net-db
+    app.kubernetes.io/name: datum-net-db
     app.kubernetes.io/managed-by: ankra
 spec:
   instances: ${{ ankra.database_instances }}
@@ -12,8 +12,8 @@ spec:
     size: ${{ ankra.database_storage }}
   bootstrap:
     initdb:
-      database: datum.net-db
-      owner: datum.net-db
+      database: datum-net-db
+      owner: datum-net-db
   primaryUpdateStrategy: unsupervised
   enableSuperuserAccess: false
   resources:
@@ -26,14 +26,14 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: datum.net-db
+  name: datum-net-db
   labels:
-    app.kubernetes.io/name: datum.net-db
+    app.kubernetes.io/name: datum-net-db
     app.kubernetes.io/managed-by: ankra
 spec:
   podSelector:
     matchLabels:
-      cnpg.io/cluster: datum.net-db
+      cnpg.io/cluster: datum-net-db
   policyTypes:
     - Ingress
   ingress:
